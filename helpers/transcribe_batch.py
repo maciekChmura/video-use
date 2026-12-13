@@ -1,13 +1,16 @@
-"""Batch-transcribe every video in a directory with 4 parallel workers.
+"""Batch-transcribe every video in a directory.
 
-Walks <videos_dir> for common video extensions, runs ElevenLabs Scribe on
-each, writes transcripts to <videos_dir>/edit/transcripts/<name>.json.
+Walks <videos_dir> for common video extensions, runs the transcription backend
+on each (ElevenLabs Scribe with 4 parallel workers by default; local Cohere
+Transcribe 2 with 1 worker, so the model is loaded once and inference is not
+fought over), writes transcripts to <videos_dir>/edit/transcripts/<name>.json.
 
 Cached per-file: any source that already has a transcript is skipped.
 
 Usage:
     python helpers/transcribe_batch.py <videos_dir>
     python helpers/transcribe_batch.py <videos_dir> --workers 4
+    python helpers/transcribe_batch.py <videos_dir> --backend cohere --model nano
     python helpers/transcribe_batch.py <videos_dir> --num-speakers 2
     python helpers/transcribe_batch.py <videos_dir> --edit-dir /custom/edit
 """
@@ -20,7 +23,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from transcribe import load_api_key, transcribe_one, transcript_path
+from transcribe import (
+    add_backend_args,
+    cohere_options,
+    load_api_key,
+    resolve_backend,
+    transcribe_one,
+    transcript_path,
+)
 
 
 VIDEO_EXTS = {".mp4", ".MP4", ".mov", ".MOV", ".mkv", ".MKV", ".avi", ".AVI", ".m4v"}
@@ -43,7 +53,8 @@ def main() -> None:
         default=None,
         help="Edit output directory (default: <videos_dir>/edit)",
     )
-    ap.add_argument("--workers", type=int, default=4, help="Parallel workers (default: 4)")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="Parallel workers (default: 4 for elevenlabs, 1 for cohere)")
     ap.add_argument(
         "--language",
         type=str,
@@ -62,6 +73,7 @@ def main() -> None:
         default=0,
         help="Zero-based audio track to transcribe (OBS: 0 = game, 1 = mic).",
     )
+    add_backend_args(ap)
     args = ap.parse_args()
 
     videos_dir = args.videos_dir.resolve()
@@ -84,13 +96,25 @@ def main() -> None:
         print("nothing to do")
         return
 
-    api_key = load_api_key()
+    backend = resolve_backend(args.backend)
+    api_key = load_api_key() if backend == "elevenlabs" else None
+    cohere = cohere_options(args.model, args.device, args.dtype)
+    workers = args.workers or (4 if backend == "elevenlabs" else 1)
+    if backend == "cohere":
+        if args.num_speakers:
+            print("note: --num-speakers is ignored by the cohere backend (no diarization)")
+        if workers > 1:
+            print("note: extra cohere workers only overlap audio extraction; "
+                  "the model runs one window at a time")
+        # Load the model once up front so every worker shares it.
+        from transcribe_cohere import get_engine
+        get_engine(verbose=True, **cohere)
 
-    print(f"transcribing {len(pending)} files with {args.workers} parallel workers")
+    print(f"transcribing {len(pending)} files with {workers} parallel worker(s) [{backend}]")
     t0 = time.time()
 
     errors: list[tuple[Path, str]] = []
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
                 transcribe_one,
@@ -101,6 +125,8 @@ def main() -> None:
                 num_speakers=args.num_speakers,
                 verbose=False,
                 audio_track=args.audio_track,
+                backend=backend,
+                cohere=cohere,
             ): v
             for v in pending
         }
