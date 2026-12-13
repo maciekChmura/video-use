@@ -66,6 +66,7 @@ brew install yt-dlp             # optional, for downloading online sources
 # 3. Add your ElevenLabs API key
 cp .env.example .env
 $EDITOR .env                    # ELEVENLABS_API_KEY=...
+#    ...or skip the key and transcribe locally (Cohere Transcribe 2): see README-COHERE.md
 ```
 
 ## How it works

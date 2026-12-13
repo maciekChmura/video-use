@@ -14,6 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 animations = ["manim"]
+# Local transcription backend (Cohere Transcribe 2). Needs Python 3.11+.
+local = ["transformers[torch,audio]>=5.27.0; python_version >= '3.11'"]
 
 [build-system]
 requires = ["setuptools>=61.0"]

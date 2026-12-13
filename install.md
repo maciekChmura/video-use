@@ -1,6 +1,6 @@
 ---
 name: video-use-install
-description: Install video-use into the current agent (Claude Code, Codex, Hermes, Openclaw, etc.) and wire up ffmpeg + the ElevenLabs API key so the user can start editing immediately.
+description: Install video-use into the current agent (Claude Code, Codex, Hermes, Openclaw, etc.) and wire up ffmpeg + a transcription backend (ElevenLabs API key, or local Cohere Transcribe 2 with no key) so the user can start editing immediately.
 ---
 
 # video-use install
@@ -15,7 +15,7 @@ Three things must exist on this machine:
 
 1. The `video-use` repo cloned somewhere stable.
 2. `ffmpeg` on `$PATH` (plus optional `yt-dlp` for online sources).
-3. An ElevenLabs API key in `.env` at the repo root (for Scribe transcription).
+3. A transcription backend: either an ElevenLabs API key in `.env` at the repo root (Scribe), or the local Cohere Transcribe 2 backend (`uv sync --extra local`, no key; see `README-COHERE.md`).
 
 And one thing must be true about the current agent:
 
@@ -23,7 +23,7 @@ And one thing must be true about the current agent:
 
 ## Install prompt contract
 
-- Do everything yourself. Only ask the user for things you cannot generate — the ElevenLabs API key, and confirmation before `brew install`.
+- Do everything yourself. Only ask the user for things you cannot generate — the ElevenLabs API key (skip this when the user wants the local Cohere backend), and confirmation before `brew install`.
 - Prefer a stable clone path like `~/Developer/video-use` (not `/tmp`, not `~/Downloads`).
 - The skill references helpers by bare name (`transcribe.py`, `render.py`). That works because SKILL.md and `helpers/` ship together — keep them as siblings when you register the skill.
 - After install, verify by running one real command against one real file. Don't declare success on file-existence checks alone.
@@ -89,9 +89,21 @@ Figure out which agent you are running under, and register once. A symlink of th
 
 If you can't tell which agent you're in, ask the user once: "which agent am I running under — Claude Code, Codex, or something else?" Then pick the right target.
 
-### 5. ElevenLabs API key
+### 5. Transcription backend
 
-Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
+Two backends, picked by `TRANSCRIBE_BACKEND` (env or `.env`): `elevenlabs` (hosted Scribe, needs a key) or `cohere` (local Cohere Transcribe 2, no key). With neither set, `elevenlabs` is used if a key exists, otherwise `cohere`.
+
+**If the user wants local transcription (or has no ElevenLabs key): do not ask for a key.** Install the local deps, set the backend, and skip the rest of this section:
+
+```bash
+cd ~/Developer/video-use
+uv sync --extra local             # or: pip install -e ".[local]"  (needs Python 3.11+)
+printf 'TRANSCRIBE_BACKEND=cohere\n' >> .env
+```
+
+The first transcription downloads the model (nano is about 1 GB). Optional settings: `COHERE_MODEL=nano|2b`, `COHERE_DEVICE=auto|mps|cuda|cpu`. Limits: no speaker diarization, no audio events. Details in `README-COHERE.md`.
+
+**Otherwise, ElevenLabs (Scribe):** without a key, the hosted backend cannot transcribe.
 
 1. Check existing state in this order and stop at the first hit:
 
@@ -134,7 +146,7 @@ python ~/Developer/video-use/helpers/timeline_view.py --help >/dev/null && echo 
 ffprobe -version | head -1
 ```
 
-Full transcription test is optional at install time — it burns Scribe credits. Better to wait until the user hands you their first clip.
+Full transcription test is optional at install time — Scribe burns credits, and the Cohere backend downloads a model on first use. Better to wait until the user hands you their first clip.
 
 ### 7. Hand off
 
@@ -158,5 +170,5 @@ Tell the user, in one short message:
 - `yt-dlp` is optional. Don't block install on it; install lazily the first time a user asks to pull from a URL.
 - Node.js/npm are only needed for HyperFrames or Remotion slots. HyperFrames currently requires Node.js 22+.
 - HyperFrames, Remotion, and Manim are optional animation engines. Don't install or prefer one globally during setup; pick the engine per animation slot in `SKILL.md`. HyperFrames can run through `npx --yes hyperframes ...` in the slot directory. Remotion can be scaffolded with `npx create-video@latest` or installed inside the slot before rendering.
-- Never run transcription as part of install verification unless the user explicitly asks — Scribe costs real money.
+- Never run transcription as part of install verification unless the user explicitly asks — Scribe costs real money, and Cohere downloads about 1 GB of weights on first use.
 - If the user is on Linux without a package manager Claude recognizes, print the manual `ffmpeg` install URL and wait rather than guessing.

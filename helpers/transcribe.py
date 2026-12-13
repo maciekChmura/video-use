@@ -1,16 +1,23 @@
-"""Transcribe a video with ElevenLabs Scribe.
+"""Transcribe a video with ElevenLabs Scribe or a local Cohere Transcribe 2 model.
 
-Extracts mono 16kHz audio via ffmpeg, uploads to Scribe with verbatim +
-diarize + audio events + word-level timestamps, writes the full response
-to <edit_dir>/transcripts/<video_stem>.json.
+Extracts mono 16kHz audio via ffmpeg, then either
+  - elevenlabs: uploads to Scribe with verbatim + diarize + audio events +
+    word-level timestamps, or
+  - cohere: runs Cohere Transcribe 2 locally (verbatim, word-level timestamps,
+    no diarization, no audio events) and writes a Scribe-shaped JSON.
+Writes the result to <edit_dir>/transcripts/<video_stem>.json.
 
-Cached: if the output file already exists, the upload is skipped.
+Backend: --backend, else TRANSCRIBE_BACKEND (env or .env), else elevenlabs when
+ELEVENLABS_API_KEY is set, else cohere.
+
+Cached: if the output file already exists, transcription is skipped.
 
 Usage:
     python helpers/transcribe.py <video_path>
     python helpers/transcribe.py <video_path> --edit-dir /custom/edit
     python helpers/transcribe.py <video_path> --language en
-    python helpers/transcribe.py <video_path> --num-speakers 2
+    python helpers/transcribe.py <video_path> --num-speakers 2      (elevenlabs only)
+    python helpers/transcribe.py <video_path> --backend cohere --model 2b
 """
 
 from __future__ import annotations
@@ -33,7 +40,8 @@ import requests
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
 
-def load_api_key() -> str:
+def read_setting(name: str) -> str:
+    """A setting from .env at the repo root, ./.env, or the environment ("" if unset)."""
     for candidate in [Path(__file__).resolve().parent.parent / ".env", Path(".env")]:
         if candidate.exists():
             for line in candidate.read_text().splitlines():
@@ -41,12 +49,40 @@ def load_api_key() -> str:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                if k.strip() == "ELEVENLABS_API_KEY":
+                if k.strip() == name and v.strip().strip('"').strip("'"):
                     return v.strip().strip('"').strip("'")
-    v = os.environ.get("ELEVENLABS_API_KEY", "")
+    return os.environ.get(name, "")
+
+
+def load_api_key() -> str:
+    v = read_setting("ELEVENLABS_API_KEY")
     if not v:
-        sys.exit("ELEVENLABS_API_KEY not found in .env or environment")
+        sys.exit("ELEVENLABS_API_KEY not found in .env or environment "
+                 "(or use the local backend: --backend cohere)")
     return v
+
+
+BACKENDS = ("elevenlabs", "cohere")
+
+
+def resolve_backend(explicit: str | None = None) -> str:
+    """--backend, else TRANSCRIBE_BACKEND, else elevenlabs if a key exists, else cohere."""
+    choice = (explicit or read_setting("TRANSCRIBE_BACKEND")).strip().lower()
+    if choice:
+        if choice not in BACKENDS:
+            sys.exit(f"unknown backend {choice!r}; use one of: {', '.join(BACKENDS)}")
+        return choice
+    return "elevenlabs" if read_setting("ELEVENLABS_API_KEY") else "cohere"
+
+
+def cohere_options(model: str | None = None, device: str | None = None,
+                   dtype: str | None = None) -> dict:
+    """Flags win over COHERE_MODEL / COHERE_DEVICE / COHERE_DTYPE settings."""
+    return {
+        "model": model or read_setting("COHERE_MODEL") or None,
+        "device": device or read_setting("COHERE_DEVICE") or None,
+        "dtype": dtype or read_setting("COHERE_DTYPE") or None,
+    }
 
 
 def count_audio_tracks(video_path: Path) -> int:
@@ -128,16 +164,21 @@ def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
 def transcribe_one(
     video: Path,
     edit_dir: Path,
-    api_key: str,
+    api_key: str | None = None,
     language: str | None = None,
     num_speakers: int | None = None,
     verbose: bool = True,
     audio_track: int = 0,
+    backend: str | None = None,
+    cohere: dict | None = None,
 ) -> Path:
     """Transcribe a single video. Returns path to transcript JSON.
 
     Cached: returns existing path immediately if the transcript already exists.
+    backend: "elevenlabs" or "cohere" (default: resolve_backend()). cohere: dict
+    from cohere_options().
     """
+    backend = backend or resolve_backend()
     transcripts_dir = edit_dir / "transcripts"
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     out_path = transcript_path(edit_dir, video, audio_track)
@@ -160,22 +201,29 @@ def transcribe_one(
         audio = Path(tmp) / f"{video.stem}.wav"
         extract_audio(video, audio, audio_track)
 
-        # Uploading silence costs the same as uploading speech and returns
-        # nothing, so catch the wrong-track case before paying for it.
+        # Silence returns nothing (and Scribe bills it like speech), so catch
+        # the wrong-track case before transcribing.
         peak = peak_dbfs(audio)
         if peak < -60.0:
             raise RuntimeError(
                 f"track {audio_track + 1} of {video.name} is silent "
-                f"(peak {peak:.1f} dBFS) - not uploading. "
+                f"(peak {peak:.1f} dBFS) - not transcribing. "
                 + (f"The file has {n_tracks} audio tracks; try --audio-track "
                    + " or ".join(str(i) for i in range(n_tracks) if i != audio_track) + "."
                    if n_tracks > 1 else "Check the source audio.")
             )
 
-        size_mb = audio.stat().st_size / (1024 * 1024)
-        if verbose:
-            print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
-        payload = call_scribe(audio, api_key, language, num_speakers)
+        if backend == "cohere":
+            from transcribe_cohere import call_cohere  # heavy deps: import lazily
+
+            if verbose:
+                print(f"  transcribing {video.stem}.wav locally (Cohere Transcribe 2)", flush=True)
+            payload = call_cohere(audio, language, verbose=verbose, **(cohere or cohere_options()))
+        else:
+            size_mb = audio.stat().st_size / (1024 * 1024)
+            if verbose:
+                print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
+            payload = call_scribe(audio, api_key or load_api_key(), language, num_speakers)
 
     out_path.write_text(json.dumps(payload, indent=2))
     dt = time.time() - t0
@@ -189,8 +237,21 @@ def transcribe_one(
     return out_path
 
 
+def add_backend_args(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--backend", choices=BACKENDS, default=None,
+                    help="Transcription backend (default: TRANSCRIBE_BACKEND, else elevenlabs "
+                         "if ELEVENLABS_API_KEY is set, else cohere).")
+    ap.add_argument("--model", default=None,
+                    help="cohere backend: 'nano' (450M, default), '2b' (2B), or a HF id / path. "
+                         "Env: COHERE_MODEL.")
+    ap.add_argument("--device", default=None, choices=["auto", "mps", "cuda", "cpu"],
+                    help="cohere backend: auto picks mps, then cuda, then cpu. Env: COHERE_DEVICE.")
+    ap.add_argument("--dtype", default=None, choices=["auto", "float32", "float16", "bfloat16"],
+                    help="cohere backend: auto = float32 (float16 on CUDA). Env: COHERE_DTYPE.")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Transcribe a video with ElevenLabs Scribe")
+    ap = argparse.ArgumentParser(description="Transcribe a video with ElevenLabs Scribe or local Cohere Transcribe 2")
     ap.add_argument("video", type=Path, help="Path to video file")
     ap.add_argument(
         "--edit-dir",
@@ -202,14 +263,17 @@ def main() -> None:
         "--language",
         type=str,
         default=None,
-        help="Optional ISO language code (e.g., 'en'). Omit to auto-detect.",
+        help="Optional ISO language code (e.g., 'en'). Omit to auto-detect "
+             "(cohere: pass it for clips shorter than ~4 s).",
     )
     ap.add_argument(
         "--num-speakers",
         type=int,
         default=None,
-        help="Optional number of speakers when known. Improves diarization accuracy.",
+        help="Optional number of speakers when known. Improves diarization accuracy "
+             "(elevenlabs only; the cohere backend does not diarize).",
     )
+    add_backend_args(ap)
     ap.add_argument(
         "--audio-track",
         type=int,
@@ -225,7 +289,10 @@ def main() -> None:
         sys.exit(f"video not found: {video}")
 
     edit_dir = (args.edit_dir or (video.parent / "edit")).resolve()
-    api_key = load_api_key()
+    backend = resolve_backend(args.backend)
+    api_key = load_api_key() if backend == "elevenlabs" else None
+    if backend == "cohere" and args.num_speakers:
+        print("note: --num-speakers is ignored by the cohere backend (no diarization)")
 
     transcribe_one(
         video=video,
@@ -234,6 +301,8 @@ def main() -> None:
         language=args.language,
         num_speakers=args.num_speakers,
         audio_track=args.audio_track,
+        backend=backend,
+        cohere=cohere_options(args.model, args.device, args.dtype),
     )
 
 
